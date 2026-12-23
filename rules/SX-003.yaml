@@ -1,0 +1,26 @@
+id: SX-003
+version: 1
+enabled: true
+title: Successful login after repeated failures
+type: sequence
+severity: high
+confidence: high
+steps:
+  - name: failures
+    match:
+      event_type: authentication_failure
+    count: 5
+  - name: success
+    match:
+      event_type: authentication_success
+    count: 1
+by: [user, source_ip]
+within: 10m
+attack:
+  - technique: T1110
+    tactic: credential-access
+    rationale: Failures are followed by a successful authentication for the same account.
+  - technique: T1078
+    tactic: persistence
+    rationale: A compromised valid account may be used for persistence.
+false_positive_notes: A user legitimately mistyping then succeeding within ten minutes.

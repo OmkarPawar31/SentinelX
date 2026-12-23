@@ -1,0 +1,14 @@
+id: SX-010
+version: 1
+enabled: true
+title: Audit log cleared
+type: stateless
+severity: high
+confidence: high
+match:
+  event_type: log_cleared
+attack:
+  - technique: T1070.001
+    tactic: defense-evasion
+    rationale: Clearing the audit log destroys evidence of attacker activity.
+false_positive_notes: Legitimate log rotation performed by administrators.

@@ -1,0 +1,38 @@
+SentinelX Light - Logics and Algorithms
+
+1. Ingestion and normalization
+- Agent tailing: reads configured log files incrementally using a checkpoint (file path -> device/inode/offset). On poll, it detects rotation/truncation when inode/device changes or file size < offset, then restarts at offset 0. It buffers events and flushes when batch_size (200) or flush_seconds (2s) is reached.
+- Delivery: POST /api/v1/ingest/events with X-Agent-Key. Retries use exponential backoff (delay=min(max, initial*multiplier^(attempt-1)) + random*jitter) for network/429/5xx failures; auth/validation failures are not retried.
+- Parsing: source-specific parsers (Linux auth syslog, Windows Security/Sysmon JSON) extract normalized fields (timestamp, event_type, user, source_ip, host, process, outcome). Invalid/future timestamps are counted as parse failures.
+
+2. Deterministic IDs and deduplication
+- Event dedup: dedup_hash = SHA-256 over canonical event identity fields; Mongo unique index on dedup_hash makes insert_many idempotent (duplicates ignored).
+- Alert dedup: dedup_key = SHA-256(rule_id | group_key | episode_bucket). alert_id = UUIDv5(namespace, dedup_key). Upsert on dedup_key prevents duplicate alerts across replay/restart.
+- Incident ID: deterministic SHA-256-derived ID from correlation key/entity context so the same incident is addressed idempotently.
+
+3. Detection engine (rule DSL)
+- Rules are YAML DSL (stateless, threshold, distinct_count, sequence) with match conditions, group_by, window, threshold/distinct_field, suppress.
+- Engine is sequential, event-time ordered. It maintains per-rule in-memory state: sliding windows/deques keyed by group key, seen event IDs, and active episodes.
+- Watermark/late handling: watermark = max_seen_event_time - grace_seconds (default 60s). Events older than watermark are stored but not evaluated (late_events counter). Seen-event set prevents double counting during replay/warm start.
+- Threshold rule: for matching event, append to group window, prune events outside window, fire when count >= threshold.
+- Distinct-count rule: track distinct values (e.g., usernames) within window; fire when distinct count >= threshold.
+- Sequence rule: track step-one matches and require step-two within configured sequence window/group constraints.
+- Stateless rule: emit alert per matching event (dedup by event identity).
+- Evidence: each alert keeps bounded evidence_event_ids and evidence_snapshot (raw capped) for explainability.
+
+4. Warm start and pipeline
+- On startup, warm_start replays stored events from latest_timestamp - longest_rule_window through the same engine with a seen-ID set to avoid double-counting.
+- Pipeline is a bounded asyncio.Queue + one consumer task (ordering/back-pressure). Ingest rejects batches that exceed queue capacity (429) before insertion/enqueue side effects.
+
+5. Enrichment and explainable risk
+- Enrichment is offline/local only: GeoIP (MaxMind mmdb, optional) and local abuse.ch feed indicators in Mongo. Missing providers produce status "unavailable"; no external runtime calls.
+- Risk score (0-100, clamped): base severity + confidence adjustment + bounded volume factor (event_count/threshold, capped) + feed-match bonus + bounded tactic bonus. Factors are stored for explainability.
+
+6. Correlation
+- Correlator groups alerts into incidents by shared entities (user/IP) within correlation window (default 30 min), ignoring generic entities.
+- Uses deterministic incident IDs and merge handling (merged_into). Incident timeline combines related alert/event evidence.
+
+7. Evaluation algorithms
+- E1 detection accuracy: labels define expected (scenario, rule) episodes. Alerts are matched one-to-one deterministically: sort alerts by start; for each alert choose unmatched expected pair with same rule, overlapping entities, and largest time-overlap within 2-minute tolerance; tie-break by scenario_id. TP=matched, FP=unmatched alert (excluding related-unexpected-rule overlap reported separately), FN=unmatched expected. Precision/Recall/F1 reported; zero denominators reported as N/A. Benign-window FPR: split non-attack timeline into 10-minute windows; FPR = windows with FP / benign windows, plus FP/hour.
+- E2 correlation: assign alerts to scenarios by same overlap logic; compute alert-to-incident reduction, grouping purity (dominant-scenario share per incident), one-incident-per-scenario ratio, over-merge rate (incidents containing alerts from >=2 scenarios), and chain-linkage.
+- E4 performance: paced whole-pipeline replay at 100/500/1000 EPS, 3 repetitions, warm-up discarded; latency = alert.created_at - event.ingested_at (p50/p95). DB-only insert_many benchmark (1000-event batches) and query latencies reported separately.

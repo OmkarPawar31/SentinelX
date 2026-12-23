@@ -1,0 +1,20 @@
+server_url: http://127.0.0.1:8000/api/v1/ingest/events
+agent_id: linux-lab-01
+agent_key_env: SENTINELX_AGENT_KEY
+checkpoint_path: agent/checkpoint.json
+batch_size: 200
+flush_seconds: 2
+poll_seconds: 0.5
+request_timeout_seconds: 30
+max_line_bytes: 8192
+retry:
+  attempts: 5
+  initial_seconds: 1
+  max_seconds: 30
+  multiplier: 2
+  jitter_seconds: 0.5
+inputs:
+  - path: /var/log/auth.log
+    source: linux_auth
+    hostname: linux-lab-01
+    dataset_id: linux-auth

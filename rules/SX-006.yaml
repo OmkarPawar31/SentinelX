@@ -1,0 +1,26 @@
+id: SX-006
+version: 1
+enabled: true
+title: Suspicious PowerShell execution
+type: stateless
+severity: high
+confidence: medium
+match:
+  all:
+    - event_type: process_created
+    - any:
+        - process.image|endswith: powershell.exe
+        - process.image|endswith: pwsh.exe
+    - any:
+        - process.cmdline|contains_any:
+            - -enc
+            - -encodedcommand
+            - frombase64string
+            - downloadstring
+            - invoke-expression
+            - iex
+attack:
+  - technique: T1059.001
+    tactic: execution
+    rationale: PowerShell with encoded or download/execute indicators.
+false_positive_notes: Administrative scripts using encoded commands during deployment.

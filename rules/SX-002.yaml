@@ -1,0 +1,19 @@
+id: SX-002
+version: 1
+enabled: true
+title: Password spraying across many accounts
+type: distinct_count
+severity: medium
+confidence: medium
+match:
+  event_type: authentication_failure
+group_by: [source_ip]
+window: 10m
+distinct_field: user
+distinct_threshold: 5
+suppress: 10m
+attack:
+  - technique: T1110.003
+    tactic: credential-access
+    rationale: One source fails against many distinct usernames.
+false_positive_notes: NAT gateways or shared proxies where many users mistype passwords.

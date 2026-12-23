@@ -1,0 +1,14 @@
+id: SX-009
+version: 1
+enabled: true
+title: New local account created
+type: stateless
+severity: medium
+confidence: medium
+match:
+  event_type: account_created
+attack:
+  - technique: T1136.001
+    tactic: persistence
+    rationale: Creating a local account can establish persistence.
+false_positive_notes: Provisioning tools or administrators creating accounts.

@@ -1,0 +1,16 @@
+id: SX-004
+version: 1
+enabled: true
+title: Privileged group change
+type: stateless
+severity: high
+confidence: medium
+match:
+  all:
+    - event_type: group_member_added
+    - fields.group|in: [sudo, wheel, admin, administrators, domain admins]
+attack:
+  - technique: T1098
+    tactic: persistence
+    rationale: Adding an account to a privileged group is a common persistence step.
+false_positive_notes: Legitimate administrator onboarding or break-glass maintenance.

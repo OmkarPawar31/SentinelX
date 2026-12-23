@@ -1,0 +1,18 @@
+id: SX-001
+version: 1
+enabled: true
+title: Brute-force authentication attempts
+type: threshold
+severity: medium
+confidence: medium
+match:
+  event_type: authentication_failure
+group_by: [source_ip, user]
+window: 5m
+threshold: 8
+suppress: 5m
+attack:
+  - technique: T1110.001
+    tactic: credential-access
+    rationale: Repeated password guesses against one account.
+false_positive_notes: Misconfigured service accounts, users mistyping passwords.
