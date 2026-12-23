@@ -1,0 +1,821 @@
+
+
+=== PAGE 1 ===
+SentinelX — Light Master Prompt (20-day 
+build)
+Version 1.1 (light) · 12 December 2026 · Paste everything from Section 0 onward into your AI
+coding assistant (Claude Code, Cursor, etc.). Section 16 is a changelog for you, the human,
+showing what was cut, what was kept from the review, and why.
+How to use it: give the assistant this whole document at the start. Then tell it: "Start with
+Milestone M0." Move to the next milestone only after the previous one's Definition of
+Done passes.
+0. Role and working agreement
+You are a senior security-software engineer helping me build SentinelX Light, a compact
+SIEM for an internship portfolio and a PDF report. I have about 11 days (12–22 December)
+for this project, and a second project to build afterwards, so scope discipline matters
+more than completeness. Rules:
+1. Work milestone by milestone (Section 14). Do not start a milestone before the
+previous Definition of Done (DoD) passes. At the end of each one, list what was built,
+how to run it, which tests pass and the known limitations.
+2. Never fabricate. No invented metrics, screenshots, benchmark numbers or test
+results. Every number in the report must come from a script in eval/  that I can re-
+run.
+3. Do not claim a feature works until a test proves it.
+4. Ask before deviating. If something here is wrong or too big for the time, stop, explain,
+and propose a smaller version.
+5. Verify library APIs against current official documentation and pin exact versions.
+6. Core before extras. Items marked (optional) are built only after the milestone DoD
+passes.
+7. Security-first defaults (Section 10).
+8. Small, typed, documented code: ruff  and mypy  for Python, strict TypeScript.
+9. Keep docs/limitations.md  updated with every shortcut taken, so the report can
+state limitations honestly.
+1. Scope
+SentinelX Light ingests Linux and Windows (Security and Sysmon) logs, normalises them
+to one schema, runs event-time detection rules, enriches alerts offline, groups alerts into
+incidents, scores risk with an explainable formula, tags detections with MITRE ATT&CK,
+1 / 20
+
+=== PAGE 2 ===
+and shows everything in a small dashboard with a measured evaluation.
+Research questions:
+RQ1: How accurately do the rules identify labelled attack scenarios, using
+consistently defined precision, recall, F1 and false-positive rate?
+RQ2: Does entity-based correlation reduce the number of incidents that need
+separate investigation, while preserving scenario coverage and limiting over-
+merging?
+RQ3 (optional): Does offline threat-intel matching change alert priority ranking on the
+constructed dataset?
+RQ4: What ingestion throughput and end-to-end detection latency can the pipeline
+reach at lab scale, and what role does MongoDB insertion play?
+Non-goals: no scanning of anything, no real production logs, no blocking or response
+actions.
+In scope (build) Cut from the full design (list as future work
+in the report)
+Linux auth and Windows Security/Sysmon
+JSON parsers
+Redis queue, outbox, pending-message
+recovery (replaced by an in-process queue)
+Dedup, event-time windows, watermark,
+warm start
+OpenSearch, WebSockets (replaced by 5 s
+polling)
+6 rules plus 1 optional (stateless, threshold,
+distinct-count, two-step sequence)
+Rule editor, dry-run, rule versioning in the
+database, baselines, new-country rule
+Offline enrichment: GeoLite2 and local
+abuse.ch feeds
+AbuseIPDB, OTX, VirusTotal, ATT&CK
+importer and matrix page
+Correlation into incidents, explainable risk
+score
+Refresh tokens, user and agent admin APIs,
+upload endpoint, dead-letter workflow, per-
+incident PDF export
+4 dashboard pages Impossible-travel detection
+Evaluation E1, E2, E4 (E3 optional) Machine-learning detection, multi-node
+scaling, active response
+2 / 20
+
+=== PAGE 3 ===
+2. Technology stack
+The system must work with no API keys and no GeoIP file. Missing enrichment is shown
+as unavailable , never as an error.
+Layer Choice Notes
+Frontend Next.js (App Router), React,
+TypeScript strict, Tailwind CSS,
+Recharts, TanStack Query
+Polls the API every 5 s
+Backend Python 3.12+, FastAPI, Pydantic v2,
+pydantic-settings
+One API process with a
+background pipeline task
+Database MongoDB Community 7 or 8 in
+Docker, authentication on
+The only datastore
+Driver PyMongo Async API
+( AsyncMongoClient )
+Motor is deprecated; check
+current docs
+Queue Bounded asyncio.Queue  behind a
+small EventQueue  wrapper
+No Redis
+Auth argon2-cffi  (Argon2id), PyJWT
+Rules YAML loaded with yaml.safe_load Sigma-inspired custom DSL
+GeoIP (optional) MaxMind GeoLite2 City and ASN
+.mmdb  with geoip2
+Free account; never commit the
+file
+Threat feeds
+(optional)
+abuse.ch Feodo Tracker and
+URLhaus lists
+Free; check current terms and
+whether a key is needed
+Testing pytest, pytest-asyncio, httpx; real
+MongoDB through Compose
+Quality ruff, mypy; GitHub Actions
+(optional)
+Deployment Docker Compose: mongo , api ,
+frontend
+3 / 20
+
+=== PAGE 4 ===
+3. Architecture and guarantees
+Agent or replay script --HTTPS + X-Agent-Key--> FastAPI POST /ingest/events
+   validate envelope and size limits
+   parse -> normalise -> validate        (failures -> parse_failures)
+   insert_many(events, unordered)        (duplicate-key errors ignored)
+   enqueue only the newly inserted events (bounded asyncio.Queue)
+          |
+          v
+Pipeline consumer: ONE background task, strictly sequential
+   detect (event-time windows) -> alert upsert
+   enrich (GeoIP + local feeds) -> risk score -> correlate into incident
+          |
+          v
+MongoDB (events, alerts, incidents, ...) <-- FastAPI read API <-- Next.js 
+dashboard (polling)
+Design rules the code must obey:
+1. Persist before detect. Events are in MongoDB before the pipeline sees them, so
+every alert has evidence.
+2. Idempotent writes, no transactions (a standalone MongoDB has none). event_id  is
+a UUIDv5 of the dedup_hash ; events.dedup_hash  is unique; alerts are upserted on a
+unique dedup_key ; an incident ID is derived deterministically from its first alert's
+dedup_key .
+3. One consumer. Detection, enrichment and correlation run sequentially in one task, so
+there are no races and ordering is preserved. State this as a scaling limitation.
+4. Event time, not wall-clock time. The watermark is the maximum event time seen
+minus a grace period (default 60 s). Late events beyond grace are stored, not
+evaluated, and counted in late_events . An existing alert changes only by gaining
+evidence and count during its active episode; it is never rewritten after the fact.
+5. Warm start. Before consuming, the app replays events with timestamp >= (latest
+event timestamp - longest rule window)  in timestamp order through the same
+engine. Each window entry keeps its event_id  and the engine keeps a time-evicted
+seen-ID set, so overlap with queued events cannot double-count. Alert upserts
+prevent duplicate alerts. This also recovers events that were stored but still queued
+when the process crashed.
+6. Bounded memory. One deque  per window key, evicted by watermark, with a global
+key cap and a counter when the cap is hit.
+7. Back-pressure. Queue size 10,000. Ingest checks free capacity before inserting and
+returns 429 if the batch will not fit.
+4 / 20
+
+=== PAGE 5 ===
+8. Counters kept in memory and exposed at /system/metrics : parsed, parse_failures,
+duplicates, late_events, queue_depth, alerts_created, key_cap_hits.
+Known limitation: the live queue is in memory. A crash loses nothing durable, because
+warm start recovers from MongoDB, but events older than the replay range are not re-
+evaluated.
+4. Repository structure
+sentinelx/
+  docker-compose.yml  .env.example  README.md  Makefile
+  backend/sentinelx/
+    config.py
+    api/            main.py deps.py 
+routes/{auth,ingest,events,alerts,incidents,rules,stats,eval,system}.py
+    security/       passwords.py tokens.py rbac.py
+    db/             client.py bootstrap.py repositories.py
+    collectors/     base.py linux_auth.py windows.py registry.py
+    normalisation/  models.py timestamps.py dedup.py
+    detection/      dsl.py matchers.py engine.py loader.py
+    enrichment/     geoip.py feeds.py
+    correlation/    correlator.py
+    risk/           scoring.py
+    pipeline/       queue.py consumer.py warm_start.py
+  agent/            sentinelx_agent.py config.example.yaml
+  rules/            SX-001.yaml ...
+  datasets/generator/
+  eval/             metrics.py run_e1.py run_e2.py run_e4.py results/
+  scripts/          seed_admin.py create_agent.py download_feeds.py replay.py
+  frontend/
+  tests/            unit/ integration/ fixtures/
+  docs/             architecture.md data-model.md rules.md api.md threat-
+model.md limitations.md
+5. Configuration and Docker Compose
+Settings come from environment variables through pydantic-settings : Mongo URI,
+JWT secret, token lifetime (default 8 h), grace period, event retention days, queue size,
+allowed CORS origin, cookie Secure  flag, default log timezone and year, GeoIP path, feed
+key. Provide .env.example  with placeholders only. Outside dev mode the app refuses to
+start if the JWT secret is the placeholder.
+Compose requirements:
+5 / 20
+
+=== PAGE 6 ===
+Services mongo , api , frontend . Networks: backend  (mongo, api) and edge  (api,
+frontend).
+Publish only ports 3000 and 8000, bound to 127.0.0.1 .
+MongoDB with authentication, a named volume, and an app user with readWrite  on
+the sentinelx  database only.
+Healthchecks and depends_on: condition: service_healthy . Non-root images, no
+secrets baked in.
+An idempotent bootstrap  command that creates collections, validators and indexes.
+6. MongoDB design
+Database sentinelx . Bootstrap creates every collection and its indexes; events  and
+alerts  also get $jsonSchema  validators. Pydantic models are the source of truth, and a
+test fails if the validators drift from them.
+Decision: events  is a regular collection, not time-series, because time-series collections
+cannot hold the unique index that dedup needs. Retention is a TTL index on ingested_at .
+Never put the TTL on timestamp : replayed historical datasets would be deleted at once.
+Collection Key fields Indexes
+events event_id , timestamp  (UTC), ingested_at ,
+source , hostname , event_type , outcome ,
+user , target_user , source_ip , logon_type ,
+process{image,cmdline,parent_image} ,
+dedup_hash , raw  (at most 8 KB), fields ,
+parser{name,version} , dataset_id
+unique dedup_hash ; (user,
+timestamp) ; (source_ip,
+timestamp) ; (event_type,
+timestamp) ; timestamp ; TTL on
+ingested_at  (30 days)
+alerts alert_id , rule_id , rule_version , title ,
+severity , status , verdict , created_at ,
+first_event_at , last_event_at ,
+event_count , evidence_event_ids  (cap 100),
+evidence_snapshot  (cap 20 trimmed events
+including raw ),
+entities{user,source_ip,hostname} ,
+attack[{technique_id,tactic,rationale}] ,
+risk{score,factors[{name,value,reason}]} ,
+enrichment , incident_id , dedup_key ,
+notes[] , dataset_id
+unique dedup_key ; (status,
+created_at) ; rule_id ;
+entities.source_ip ;
+entities.user ; incident_id
+incidents incident_id , title , status , created_at ,
+last_activity , alert_ids ,
+entities{users[],ips[]} , tactics[] ,
+techniques[] , risk{score,factors[]} ,
+merged_into , notes[{author,ts,text}]
+(status, risk.score) ;
+last_activity ; multikey
+entities.ips , entities.users ;
+alert_ids
+6 / 20
+
+=== PAGE 7 ===
+Data-access rules:
+All queries go through repository classes. Never build a filter from a user-supplied
+dictionary. Validate query parameters with Pydantic types and enums, and reject any
+key starting with $ .
+Cursor pagination on (timestamp, _id) , maximum page size 200, no unbounded
+find() .
+Event inserts use insert_many(ordered=False)  and swallow only duplicate-key
+errors (code 11000). The returned error details identify which events were duplicates,
+so only newly inserted events are queued.
+Dashboard aggregations start with an indexed $match  on a time range.
+7. Events, parsers, agent and generator
+event_type  values: authentication_failure , authentication_success ,
+account_created , group_member_added , process_created , log_cleared , unknown .
+Ingest envelope: {agent_id, source, hostname, events: [{line} or {json}]}  with
+source  one of linux_auth  or windows . Limits: 1,000 events per request, 1 MB body, 8 KB
+per line. The server parses; the agent stays simple.
+Parser contract: class Parser: name; version; parse(item, ctx) -> Event | None .
+Parsers are pure functions with no I/O and one fixture file each. Regexes are anchored
+and bounded; a lint test rejects nested unbounded quantifiers.
+Timestamps: store UTC. Syslog has no year or timezone, so use LOG_DEFAULT_TZ  and
+LOG_DEFAULT_YEAR  with a rollover heuristic (a parsed month more than one month ahead
+of now means the previous year). Reject events more than 24 h in the future and count
+them.
+Collection Key fields Indexes
+users username , password_hash , role , active ,
+failed_logins , locked_until
+unique username
+agents agent_id , name , key_hash  (SHA-256 of a 256-
+bit random key), active , last_used_at
+unique agent_id ; unique
+key_hash
+audit_log ts , actor , action , target , result , ip (actor, ts) ; (action, ts)
+feed_indicators type , value , source , first_seen unique (type, value, source)
+parse_failures ts , source , hostname , reason , line
+(truncated to 1 KB)
+TTL 7 days
+eval_runs run_id , experiment , dataset_id , seed ,
+config , git_commit , started_at , metrics
+unique run_id
+7 / 20
+
+=== PAGE 8 ===
+Linux auth parser (verify each pattern against real lines from the Loghub OpenSSH
+sample before finalising):
+Failed password for [invalid user] <user> from <ip> port <p> ssh2  gives
+authentication_failure .
+Invalid user <user> from <ip>  gives authentication_failure  with
+fields.invalid_user=true .
+Accepted password|publickey for <user> from <ip> port <p>  gives
+authentication_success .
+useradd ... new user: name=<u>  gives account_created ; usermod  or gpasswd
+adding a user to sudo , wheel  or admin  gives group_member_added .
+Windows input is one JSON object per line: {EventID, Channel, Computer,
+TimeCreated, EventData{...}} , produced by a PowerShell export or an EVTX converter.
+Record the converter name and version in docs/ .
+Treat - , empty strings and ::1  or 127.0.0.1  as null for source_ip , keeping the original
+in fields .
+Dedup hash: sha256(dataset_id | source | hostname | timestamp | event_type |
+user | source_ip | raw) . Including dataset_id  lets a deliberate replay under a new
+run through.
+Agent ( agent/sentinelx_agent.py ): tails configured files, saves its offset and inode in a
+checkpoint file, handles rotation, sends batches (200 lines or 2 s) with X-Agent-Key ,
+retries with exponential backoff and jitter, and never logs the key. scripts/replay.py
+EventID Channel event_type Key mapping
+4625 Security authentication_failure TargetUserName  to user, IpAddress  to
+source_ip, LogonType
+4624 Security authentication_success same fields
+4720 Security account_created TargetUserName  to target_user,
+SubjectUserName  to user
+4732 Security group_member_added member and group names, actor
+1102 Security log_cleared SubjectUserName  to user
+1 Sysmon process_created Image , CommandLine , ParentImage ,
+User
+8 / 20
+
+=== PAGE 9 ===
+posts a dataset file to the same endpoint at a chosen events-per-second rate; the
+evaluation uses it. Agent keys come from scripts/create_agent.py  and have active
+true or false.
+Synthetic generator ( datasets/generator/ ): deterministic for a given seed. It writes
+benign background (users with working-hours logins, routine processes) plus injected
+scenarios, and writes the events and a separate label file ( scenario_id , scenario_type ,
+start , end , entities, expected rule_ids ). The pipeline never reads labels. Scenarios:
+brute force, password spraying, success after failures, privileged group add, encoded
+PowerShell, new local account, log cleared, and one multi-stage chain (spraying, then
+success, then PowerShell, then account created) for the correlation experiment. Use two
+seeds: one for tuning, one held out for testing.
+8. Detection engine
+8.1 Rule DSL (YAML, loaded with yaml.safe_load , one rule per file in rules/ )
+id: SX-001
+version: 1
+enabled: true
+title: Brute-force authentication attempts
+type: threshold            # stateless | threshold | distinct_count | 
+sequence
+severity: medium           # low | medium | high | critical
+confidence: medium         # low | medium | high
+match:
+  event_type: authentication_failure
+group_by: [source_ip, user]
+window: 5m                 # at most 24h
+threshold: 8
+suppress: 5m               # episode cooldown
+attack:
+  - {technique: T1110.001, tactic: credential-access, rationale: Repeated 
+password guesses against one account.}
+false_positive_notes: Misconfigured service accounts, users mistyping 
+passwords.
+Sequence rule (exactly two steps):
+9 / 20
+
+=== PAGE 10 ===
+id: SX-003
+type: sequence
+steps:
+  - {name: failures, match: {event_type: authentication_failure}, count: 5}
+  - {name: success, match: {event_type: authentication_success}}
+by: [user, source_ip]
+within: 10m
+Match operators (field names are dotted paths into the normalised event, such as
+process.cmdline ): field: value  (case-insensitive equality), field|in ,
+field|contains_any , field|startswith , field|endswith , field|regex ,
+field|exists . Combine with all: , any:  and not: . No eval , no code in rules. Regex
+patterns are at most 200 characters, run against input truncated to 4 KB, and are rejected
+if they contain nested unbounded quantifiers.
+Rule types:
+stateless : one matching event, one alert.
+threshold : matching events per group_by  key within window  reach threshold .
+distinct_count : distinct values of distinct_field  per group_by  key within
+window  reach distinct_threshold .
+sequence : step 1 (with count  matching events) followed by step 2 (one event) for
+the same by  keys within within .
+Engine semantics:
+1. Windows slide on event time. State older than the watermark minus the longest
+window is evicted.
+2. An alert fires when the condition is first met for a key, which starts an episode. While
+matches keep arriving within suppress , the same alert gains evidence ( $inc
+event_count , $set last_event_at , evidence IDs up to the cap) instead of a new
+alert appearing.
+3. dedup_key = sha256(rule_id | group_key | episode_start_bucket) . Alert writes
+are upserts on dedup_key .
+4. Every window entry records its event_id . The seen-ID set drops an event the engine
+has already counted.
+5. The alert's evidence_snapshot  is written when the alert is created and extended
+while the episode is active, up to its cap.
+10 / 20
+
+=== PAGE 11 ===
+8.2 Rule pack
+Each rule file documents its intent, severity rationale, known benign triggers
+( false_positive_notes ) and tunable parameters. Each rule ships with a positive, a
+negative, a boundary and a benign near-miss fixture.
+ID Rule Type Logic ATT&CK
+SX-001 Brute force threshold at least 8 failures for the
+same source_ip  and
+user  in 5 min (medium)
+T1110.001,
+credential-
+access
+SX-002 Password
+spraying
+distinct_count at least 5 distinct users
+failing from one
+source_ip  in 10 min
+(medium)
+T1110.003,
+credential-
+access
+SX-003
+(optional)
+Success
+after failures
+sequence 5 failures then a success
+for the same user and IP
+within 10 min (high)
+T1110, T1078,
+credential-
+access
+SX-004 Privileged
+group
+change
+stateless group_member_added
+where the group is sudo ,
+wheel , admin ,
+Administrators  or
+Domain Admins  (high)
+T1098,
+persistence
+SX-006 Suspicious
+PowerShell
+stateless process_created , image
+ends with
+powershell.exe  or
+pwsh.exe , command line
+contains any of -enc , -
+encodedcommand ,
+FromBase64String ,
+DownloadString ,
+Invoke-Expression , IEX
+(high). Weak indicators
+alone do not alert in v1
+T1059.001,
+execution
+SX-009 New local
+account
+stateless account_created
+(medium)
+T1136.001,
+persistence
+SX-010 Audit log
+cleared
+stateless log_cleared  (high) T1070.001,
+defense-
+evasion
+11 / 20
+
+=== PAGE 12 ===
+8.3 Loading and ATT&CK tags
+Rules load once at startup from rules/ , validated against a schema. An invalid rule stops
+startup with a clear error naming the file. GET /rules  is read-only. Changing a rule means
+editing the file and restarting. Alerts store rule_id  and rule_version . ATT&CK
+technique IDs and tactic names are written statically in each rule; there is no importer in
+v1.
+9. Enrichment, correlation and risk
+9.1 Enrichment (offline only)
+Runs at alert creation, only for public IPs ( ipaddress.ip_address(x).is_global ).
+Private, loopback, link-local and reserved addresses are skipped.
+GeoLite2 gives country and ASN. The local feed_indicators  collection gives feed
+matches. Each provider records a status of ok , no_data  or unavailable .
+Output on the alert: enrichment.<ip> = {geo{country,asn,org},
+feeds[{source,type}], status{geoip,feeds}} .
+scripts/download_feeds.py  refreshes feeds, replacing records by source. No third-
+party network calls happen at runtime, so no usernames, hostnames or logs can leave
+the machine.
+9.2 Correlation (inline, after enrichment)
+1. Entities: collect user  and source_ip . Drop nulls and an ignore-list ( SYSTEM , LOCAL
+SERVICE , - , 0.0.0.0 , localhost), because merging on generic entities glues
+unrelated incidents together.
+2. Already assigned? If any incident already lists this alert's ID in alert_ids , set
+alert.incident_id  to it, recompute, and stop. This makes redelivery and crash
+recovery safe.
+3. Candidates: open incidents with last_activity >= alert.first_event_at - 30
+min  that share a user or an IP.
+4. No candidate: upsert an incident whose ID is derived from this alert's dedup_key .
+One candidate: attach the alert. Several: keep the oldest as primary, then in this fixed
+order add the alert IDs to the primary, repoint alerts.incident_id , and set
+merged_into  on the others. Readers follow merged_into .
+5. Recompute tactics, techniques, entities, last_activity  and risk. The title is
+generated, for example <tactic> activity involving <primary entity> .
+12 / 20
+
+=== PAGE 13 ===
+Status models. Alert: new , investigating , resolved , with a verdict ( true_positive ,
+false_positive , benign_true_positive ) required to resolve. Incident: open ,
+investigating , closed , with a note required to close. Every change is audited.
+Timeline: GET /incidents/{id}/timeline  merges events from the linked alerts'
+evidence (live events if present, otherwise evidence_snapshot ) with alert markers,
+sorted by event time.
+9.3 Explainable risk score
+Alert risk is deterministic, clamped to 0–100, and stores each factor as {name, value,
+reason} .
+Incident risk = clamp(max(alert scores) + min(15, 5 * (distinct_tactics - 1)),
+0, 100) . Bands: 80–100 critical, 60–79 high, 40–59 medium, below 40 low. All constants
+live in config. Adjust weights only against the tuning seed and report on the held-out
+seed, and record the steps in docs/risk-calibration.md .
+10. API and security
+Auth model: login sets a JWT in an HttpOnly , SameSite=Strict  cookie ( Secure
+configurable for local development), lifetime 8 h, no refresh tokens. Every non-GET
+request must carry an Origin  header matching the allowlist and the header X-
+Requested-With: sentinelx . CORS allows only the exact frontend origin with
+credentials, never a wildcard. Passwords use Argon2id with a minimum length of 12. Five
+failed logins lock the account for 15 min. Login errors are generic. Users are created by
+scripts/seed_admin.py  with a chosen role.
+Factor Default value
+Base severity low 20, medium 40, high 60, critical 80
+Rule confidence low −10, medium 0, high +5
+Volume (threshold rules) min(10, round(2 * log2(event_count /
+threshold))) , never below 0
+Threat-intel feed match +15
+Area Endpoints (base /api/v1 ) Roles
+Auth POST /auth/login , POST /auth/logout ,
+GET /auth/me
+any
+13 / 20
+
+=== PAGE 14 ===
+Use a consistent JSON error format, never return stack traces, paginate every list, and
+validate all input with strict Pydantic types and enums.
+Security checklist:
+JWT with iss , aud , jti , exp ; secret of at least 32 bytes from env; algorithm pinned
+on verification.
+RBAC through a FastAPI dependency on every route, with a test that runs every route
+against every role.
+Log content is attacker-controlled. The UI renders it as text only (never
+dangerouslySetInnerHTML ), control characters are stripped from displayed raw , and
+server logs are structured.
+No $ -prefixed keys from users, no user-built query filters, yaml.safe_load  only, no
+eval , exec  or pickle .
+Rate limits (in memory is fine): login 5 per minute per IP, ingest per agent. Request size
+limits as in Section 7.
+Audit log entries for: login success and failure, logout, alert and incident changes,
+agent key use failures.
+Retention: events 30 days; alerts and incidents stay viewable because of the evidence
+snapshot.
+Area Endpoints (base /api/v1 ) Roles
+Ingest POST /ingest/events  (agent key) agent
+Events GET /events  (filters: time range, source,
+hostname, user, source_ip, event_type; cursor
+paging)
+analyst, admin (viewer sees
+no raw )
+Alerts GET /alerts , GET /alerts/{id} , PATCH
+/alerts/{id}  (status, verdict, note)
+read: all; write: analyst, admin
+Incidents GET /incidents , GET /incidents/{id} ,
+GET /incidents/{id}/timeline , PATCH
+/incidents/{id}
+read: all; write: analyst, admin
+Rules GET /rules  (read-only) all
+Stats GET /stats/overview all
+Evaluation GET /eval/runs , GET /eval/runs/{id} all
+System GET /health  (no auth, minimal); GET
+/system/metrics  (queue depth, counters)
+admin for metrics
+14 / 20
+
+=== PAGE 15 ===
+Write a short docs/threat-model.md  (STRIDE table for agent, API, database,
+dashboard) and keep docs/limitations.md  honest.
+11. Frontend
+Dark, responsive and accessible (labels, contrast, keyboard use). Every page has loading,
+empty and error states. Data comes from a typed client (generated from the OpenAPI
+schema if time allows) using TanStack Query with a 5 s refetch interval.
+Only NEXT_PUBLIC_API_URL  is exposed to the browser.
+12. Evaluation specification
+Datasets: D1 deterministic synthetic data with labels, generated with two seeds (tuning
+and held-out test). D2 (optional smoke test): the Loghub OpenSSH sample, used only to
+check parsing and throughput because its ground truth is weak. Never tune on the test
+seed.
+Definitions (put these verbatim in the report):
+A detection episode is one alert. A positive instance is one pair of (labelled scenario,
+expected rule).
+Page Content
+/login Login form with generic errors
+/  Overview KPI cards (events per hour, open alerts, open
+incidents), alerts over time, severity breakdown,
+top source IPs, top tactics
+/alerts Filterable table (status, severity, rule, time), detail
+panel with evidence, enrichment status, risk-factor
+breakdown and ATT&CK tags, verdict buttons for
+analysts
+/incidents  and /incidents/[id] List sorted by risk; detail with timeline, linked
+alerts, entities, notes, status control and a print
+stylesheet, so the browser's Print to PDF gives a
+one-page incident summary
+/evaluation Stored runs: precision, recall and F1 per rule,
+correlation counts, latency percentiles, throughput
+15 / 20
+
+=== PAGE 16 ===
+Matching is one-to-one and deterministic. Sort alerts by start time. Assign each alert
+to the unmatched pair with the same rule, overlapping entities and the largest time
+overlap (span tolerance 2 min), breaking ties by scenario_id . An alert matches at
+most one pair and a pair at most one alert.
+TP = matched alert. FP = alert matched to no pair. FN = pair with no matched alert.
+Precision = TP / (TP + FP). Recall = TP / (TP + FN). F1 = 2PR / (P + R). If a denominator is
+zero, report N/A together with the raw counts.
+Report separately: scenario coverage (scenarios with at least one matched alert),
+related unexpected alerts (alerts from other rules that overlap a scenario's entities
+and time, not counted as FP), and benign-window FPR (benign time cut into 10-
+minute windows with no attack; FPR = windows with at least one FP alert divided by
+all benign windows, plus FP per benign hour).
+Report per rule and overall. Hand-calculated fixtures must prove the matcher (Section
+13).
+Experiment Method Output
+E1 Detection
+accuracy
+Run D1 test seed through the
+full pipeline
+TP, FP, FN, precision, recall, F1 per
+rule and overall; scenario
+coverage; benign-window FPR
+E2 Correlation value Same run, alerts alone versus
+incidents
+Alert count, incident count, share
+of scenarios whose alerts end in
+one incident, over-merge rate
+(incidents holding alerts from at
+least two scenarios divided by
+incidents)
+E3 (optional) Threat-
+intel ranking
+Add a generator option that
+uses real feed-listed public IP
+strings as attacker sources in
+half the scenarios (strings
+only, no traffic). Re-score
+stored alerts with and without
+the feed factor
+Rank of true positives and mean
+reciprocal rank. State that this
+reflects how the data was built,
+not real-world effectiveness
+16 / 20
+
+=== PAGE 17 ===
+Each run writes JSON and CSV to eval/results/  and an eval_runs  document with git
+commit, library versions, config hash, dataset ID, seed and hardware description. make
+eval  must reproduce every table and chart.
+13. Testing
+Unit:
+Parsers: invalid user, IPv6, missing fields, unicode, overlong lines, year rollover.
+DSL validator and each match operator.
+Each rule type at its boundary: exactly threshold, one below, just outside the window,
+out of order within grace, late beyond grace, duplicate event.
+Risk calculation with golden values.
+Correlator: zero, one and several candidates, and idempotency (run the same alert
+twice, interrupt between steps, expect one incident).
+Metric matcher fixtures calculated by hand: several alerts for one scenario, one alert
+overlapping two scenarios, a missed scenario, a stray alert.
+Auth: lockout, expiry, cookie flags, Origin and header check. RBAC matrix over every
+route and role. Attempts to inject $  keys.
+Integration (Compose):
+Replay the generator dataset and assert the expected alerts and incidents.
+Replay the same dataset twice and assert no extra events or alerts.
+Restart the API mid-replay and assert no duplicate alerts and none missed (this
+proves warm start and the seen-ID set).
+Overfill the queue and assert a 429 with nothing inserted.
+Security: a script tag in a username and in a command line renders inert; an oversized
+body is rejected; benign-only data yields no high or critical alert. Report the measured
+coverage figure; do not promise a number in advance.
+Experiment Method Output
+E4 Performance Replay at 100, 500 and 1,000
+events per second (add 2,000
+if stable), 3 repetitions each,
+warm-up discarded, hardware
+and Docker limits recorded.
+Also run a MongoDB-only
+insert_many  benchmark
+with batches of 1,000
+Sustained throughput; p50 and
+p95 latency from event
+ingested_at  to
+alert.created_at ; database-
+only insert rate. Report whole-
+pipeline and database-only
+results separately
+17 / 20
+
+=== PAGE 18 ===
+14. Milestones and Definitions of Done
+If behind, cut in this order: SX-003, E3, the Loghub smoke test, GeoIP, feeds, the incidents
+list page. Never cut: parsers with dedup, SX-001 and SX-002, correlation, E1 and E2.
+15. Mapping to the internship report
+M Target
+days
+Scope Definition of Done
+M0 12–13
+Dec
+Repo, Compose ( mongo , api ,
+frontend ), config, bootstrap,
+seed_admin , login, RBAC, audit log
+docker compose up  healthy;
+bootstrap is idempotent; RBAC
+matrix and cookie-flag tests pass
+M1 14–16
+Dec
+Agent key, ingest endpoint, Linux
+and Windows/Sysmon parsers,
+dedup, parse_failures ,
+replay.py , generator with labels
+Fixtures pass; Loghub sample
+parses; same seed gives identical
+output; replaying twice stores no
+extra events
+M2 17–19
+Dec
+Rule loader and DSL, engine, queue
+and consumer, warm start, rules
+SX-001, 002, 004, 006, 009, 010 (SX-
+003 optional), alerts API
+Boundary tests pass; restart-mid-
+replay test passes; benign data
+gives no high or critical alert
+M3 20 Dec Offline enrichment, correlation,
+risk score, incidents API and
+timeline
+Golden-incident and idempotency
+tests pass; works with no GeoIP
+file and no feeds
+M4 21 Dec Dashboard pages and polling All states handled; XSS test
+passes; real screenshots can be
+taken
+M5 22 Dec E1, E2, E4 (E3 optional), evaluation
+page, README, docs
+make eval  reproduces the tables;
+metric fixtures pass; README
+gets a fresh clone running in about
+10 minutes; limitations.md
+complete
+Report section Source in the repo
+Title, Abstract, Introduction README.md , Section 1
+Objectives The research questions as measurable goals
+Methodology / Implementation docs/architecture.md , Sections 3 and 8–9
+18 / 20
+
+=== PAGE 19 ===
+The internship asks for one PDF report per project and a single form submission, so keep
+the report separate from this prompt. Your deadline is still unconfirmed in writing (the
+email dates conflict), so check it with the coordinator.
+16. Changelog from v1.0 and review decisions
+What was cut for the 20-day plan: Redis and its recovery logic, OpenSearch,
+WebSockets, rule editor and dry-run, baselines and new-country rule, online threat-intel
+APIs, ATT&CK importer and matrix page, refresh tokens, user and agent admin APIs,
+upload endpoint, dead-letter workflow, per-incident PDF export. List these as future work
+in the report.
+Report section Source in the repo
+Source code / Technical details docs/data-model.md , docs/api.md , repository
+link
+Output screenshots Taken from the real running system only
+Results and Analysis eval/results/ , docs/limitations.md
+Conclusion, References Official documentation and dataset sources
+Review finding Decision in v1.1
+F-01 pending-message recovery Not applicable: no Redis
+F-02 database write versus publish
+gap
+Removed by design: warm start replays stored
+events, there is no publish step
+F-03 warm-start double counting Adopted: event_id  in windows plus a seen-ID set
+F-04 crash-safe incident assignment Adopted: deterministic incident ID, check by
+alert_id  first, fixed merge order
+F-05 precision and recall units Adopted: one-to-one episode matching with hand-
+calculated fixtures
+F-06 evidence retention Adopted in light form: evidence_snapshot  on
+each alert
+F-07 dead-letter workflow Reduced to a parse_failures  collection with a 7-
+day TTL
+F-08 upload contract Not applicable: upload endpoint cut
+19 / 20
+
+=== PAGE 20 ===
+Verify at build time (nothing here has been run): PyMongo async API names; MongoDB
+behaviour for insert_many  duplicate error details; GeoLite2 and abuse.ch terms and any
+key requirements; exact sshd log formats against real samples; the EVTX conversion tool
+you choose; the UUIDv5 and hash details for event_id .
+First instruction to the assistant
+Reply first with: (1) a five-line summary of your understanding, (2) your assumptions and
+at most five clarifying questions, and (3) your plan for Milestone M0. Then wait for my go
+before writing code.
+Review finding Decision in v1.1
+F-09 late-event semantics Adopted: stored, not evaluated, counted, alerts
+never rewritten
+F-10 impossible travel Removed
+F-11 benign near-miss fixtures Adopted for every rule
+F-12 agent key lifecycle Reduced to an active  flag and a creation script
+F-13 CSRF policy Adopted in light form: strict cookie, Origin check,
+custom header
+F-14 PDF resource fetching Not applicable: no server-side PDF; browser print
+stylesheet instead
+F-15, F-16, F-17 research wording Adopted: RQ2 and RQ4 reworded, E3 optional with
+a stated caveat
+20 / 20
