@@ -158,7 +158,10 @@ class EventRepository:
         page = docs[:limit]
         next_cursor = None
         if has_more and page:
-            next_cursor = encode_cursor(page[-1]["timestamp"], ObjectId(page[-1]["_id"]))
+            last_ts = page[-1].get("timestamp")
+            last_id = page[-1].get("_id")
+            if isinstance(last_ts, datetime) and isinstance(last_id, (ObjectId, str)):
+                next_cursor = encode_cursor(last_ts, ObjectId(last_id))
         return page, next_cursor
 
 

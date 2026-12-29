@@ -24,6 +24,8 @@ COPY datasets /app/datasets
 COPY eval /app/eval
 COPY tests /app/tests
 COPY docs /app/docs
+COPY agent /app/agent
+COPY frontend/src /app/frontend/src
 
 RUN useradd --create-home --uid 10001 appuser && chown -R appuser:appuser /app
 USER appuser
