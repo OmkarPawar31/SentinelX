@@ -33,6 +33,7 @@ services:
       - .env
     environment:
       MONGO_URI: mongodb://${MONGO_APP_USERNAME}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB}?authSource=${MONGO_DB}
+      QUEUE_SIZE: ${QUEUE_SIZE:-10000}
     volumes:
       - ./eval/results:/app/eval/results
 

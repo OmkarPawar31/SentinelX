@@ -15,6 +15,23 @@ pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
 BASE_URL = os.environ.get("SENTINELX_API_URL", "http://127.0.0.1:8000/api/v1")
 COMPOSE = ["docker", "compose"]
+COMPOSE_ENV_BLOCKLIST = frozenset(
+    {
+        "APP_ENV",
+        "MONGO_URI",
+        "MONGO_DB",
+        "MONGO_APP_USERNAME",
+        "MONGO_APP_PASSWORD",
+        "MONGO_INITDB_ROOT_USERNAME",
+        "MONGO_INITDB_ROOT_PASSWORD",
+        "JWT_SECRET",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "CORS_ORIGIN",
+        "COOKIE_SECURE",
+        "LOG_DEFAULT_YEAR",
+    }
+)
 ADMIN_USER = os.environ.get("SENTINELX_ADMIN_USER", "admin")
 ADMIN_PASS = os.environ.get("SENTINELX_ADMIN_PASS", "ChangeMeNow123!")
 CSRF = {"Origin": "http://127.0.0.1:3000", "X-Requested-With": "sentinelx"}
@@ -29,13 +46,19 @@ def _run(
     check: bool = True,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    compose_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in COMPOSE_ENV_BLOCKLIST
+    }
+    compose_env.update(env or {})
     return subprocess.run(
         [*COMPOSE, *args],
         cwd=ROOT,
         check=check,
         capture_output=True,
         text=True,
-        env={**os.environ, **(env or {})},
+        env=compose_env,
     )
 
 
@@ -156,12 +179,56 @@ def _wait_for_alerts(
     return []
 
 
+def _dotenv_values() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+def _reset_compose_state() -> None:
+    env = _dotenv_values()
+    user = env["MONGO_INITDB_ROOT_USERNAME"]
+    password = env["MONGO_INITDB_ROOT_PASSWORD"]
+    script = (
+        "const db = db.getSiblingDB(process.env.MONGO_DB);"
+        "db.events.deleteMany({});"
+        "db.alerts.deleteMany({});"
+        "db.incidents.deleteMany({});"
+        "db.parse_failures.deleteMany({});"
+        "db.audit_log.deleteMany({});"
+    )
+    _run(
+        "exec",
+        "-T",
+        "-e",
+        f"MONGO_DB={env['MONGO_DB']}",
+        "mongo",
+        "mongosh",
+        "--quiet",
+        "--username",
+        user,
+        "--password",
+        password,
+        "--authenticationDatabase",
+        "admin",
+        "--eval",
+        script,
+    )
+    _run("restart", "api")
+    _wait_api()
+
+
 @pytest.fixture(scope="module")
 def compose_stack() -> None:
     if not _enabled():
         pytest.skip("Set SENTINELX_COMPOSE_INTEGRATION=1 with the compose stack running")
     if not _api_ready():
         pytest.skip("SentinelX compose API is not reachable at SENTINELX_API_URL")
+    _reset_compose_state()
 
 
 @pytest.fixture()
@@ -280,7 +347,11 @@ def test_queue_overflow_returns_429(client: httpx.Client) -> None:
         "-c",
         "from sentinelx.config import get_settings; print(get_settings().queue_size)",
     )
-    queue_size = int(proc.stdout.strip())
+    queue_size = int(os.environ.get("SENTINELX_EXPECT_QUEUE_SIZE") or proc.stdout.strip())
+    if queue_size > 1000:
+        pytest.skip(
+            "Set QUEUE_SIZE<=1000 on the API and SENTINELX_EXPECT_QUEUE_SIZE to test 429"
+        )
     batch = queue_size + 5
     events = [
         {

@@ -19,6 +19,15 @@ Open http://127.0.0.1:3000
 - Run bootstrap twice (idempotent)
 - `pytest -q` (RBAC matrix + cookie-flag tests)
 
+## Latest verification (2027-01-01, local Docker)
+- `docker compose up -d` restored stack; `/api/v1/health` OK; `QUEUE_SIZE=10000` confirmed.
+- Unit tests (docker, no-deps): `134 passed, 3 skipped`.
+- Lint: `ruff check` passed.
+- E1: seed1337 TP=7 FP=0 FN=4 F1=0.7778; seed2024 TP=11 FP=0 FN=0 F1=1.0.
+- E2: both seeds reduction 1.375x, purity 1.0, chain_linked=True.
+- E4: performance run completed; artifacts in `eval/results/e4_performance.json`.
+- Compose integration (`SENTINELX_COMPOSE_INTEGRATION=1`): `2 passed, 1 skipped` (429 overflow case skipped at default queue size).
+
 ## Generate, replay and triage (M1/M2)
 
 ```bash
